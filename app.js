@@ -172,6 +172,22 @@ async function verifyCityBankByPhone(res, phone, amount, lock, maxRetries = 5) {
 }
 
 // ============================================================
+// Outgoing (sending) Cash In SMS - must never be stored as a payment
+// ============================================================
+// bKash: "Cash In Tk 300.00 to 0198XXXX702 successful. ..."
+// Nagad: "Cash In Successful. Amount: Tk 300.00 Customer: 018****0049 ..."
+// Received money ("Cash In Tk ... from ...", "Cash In Received") is NOT matched.
+const OUTGOING_CASH_IN_PATTERNS = [
+  /Cash\s*In\s+Tk\.?\s*[\d,]+(?:\.\d+)?\s+to\s/i,
+  /Cash\s*In\s+Successful/i
+];
+
+function isOutgoingCashInSms(message) {
+  const text = String(message || '');
+  return OUTGOING_CASH_IN_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+// ============================================================
 // Request logger
 // ============================================================
 app.use((req, res, next) => {
@@ -315,6 +331,12 @@ app.post('/sms', async (req, res) => {
       return res.status(400).json({
         status: 'ignored',
         message: 'Sender not allowed'
+      });
+    } else if (isOutgoingCashInSms(fullMessage || rawSender)) {
+      console.log('🚫 [SMS IGNORED]: outgoing Cash In message, not saved');
+      return res.status(400).json({
+        status: 'ignored',
+        message: 'Outgoing Cash In message, not a received payment'
       });
     }
 
@@ -988,6 +1010,14 @@ app.post('/sms-rem', async (req, res) => {
     if (!sms_body || !amount) {
       return res.status(400).json({
         error: "sender (as sms_body) and amount are strictly required."
+      });
+    }
+
+    if (isOutgoingCashInSms(sms_body)) {
+      console.log('🚫 [SMS-REM IGNORED]: outgoing Cash In message, not saved');
+      return res.status(400).json({
+        status: 'ignored',
+        message: 'Outgoing Cash In message, not a received payment'
       });
     }
 
