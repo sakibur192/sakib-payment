@@ -2236,6 +2236,281 @@ app.post('/api/admin/config/toggle-gateway', async (req, res) => {
   }
 });
 // ============================================================
+// Transaction history page (/me)
+// ============================================================
+// Browser asks for a login: any username + this password.
+// The page shows pending payments (which can still be claimed), so keep it private.
+const ME_PAGE_PASSWORD = process.env.ME_PAGE_PASSWORD || '77b98527cef8';
+const ME_PAGE_SIZE = 50;
+
+function requireMeLogin(req, res, next) {
+  const encoded = String(req.headers.authorization || '').replace(/^Basic\s+/i, '');
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+  const password = decoded.slice(decoded.indexOf(':') + 1);
+  res.set('Cache-Control', 'no-store');
+  if (decoded.includes(':') && password === ME_PAGE_PASSWORD) return next();
+  res.set('WWW-Authenticate', 'Basic realm="Transactions", charset="UTF-8"');
+  return res.status(401).send('Login required');
+}
+
+// What each tab reads, and which column the search box looks in.
+const ME_SOURCES = {
+  sms: {
+    table: 'sms_data',
+    searchColumn: 't.trx_id',
+    rows: 't.id, t.trx_id, t.amount, t.sender, t.message, t.status, t.created_at'
+  },
+  remittance: { table: 'remittance_sms_data', searchColumn: 't.sms_body', rows: 't.*' },
+  vip: {
+    table: 'private_user_transactions',
+    searchColumn: 't.submitted_user_code',
+    rows: 't.id, t.amount, t.status, t.submitted_user_code, t.action_by_username, t.created_at'
+  }
+};
+
+// Data for the page. ?type=sms|remittance|vip&q=<search>&status=<status>&page=1
+app.get('/me/data', requireMeLogin, async (req, res) => {
+  const type = Object.keys(ME_SOURCES).includes(req.query.type) ? req.query.type : 'sms';
+  const source = ME_SOURCES[type];
+  const search = String(req.query.q || '').trim();
+  const status = String(req.query.status || '').trim();
+  const page = Math.min(Math.max(parseInt(req.query.page, 10) || 1, 1), 1000000);
+
+  try {
+    const where = [];
+    const params = [];
+    if (search) {
+      params.push(`%${search.replace(/[\\%_]/g, '\\$&')}%`);
+      where.push(`${source.searchColumn} ILIKE $${params.length}`);
+    }
+    if (status) {
+      params.push(status);
+      where.push(`t.status = $${params.length}`);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+    const totals = await db.query(
+      `SELECT COUNT(*) AS count,
+              COALESCE(SUM(t.amount), 0) AS amount,
+              COUNT(CASE WHEN t.status = 'pending' THEN 1 END) AS pending,
+              COUNT(CASE WHEN t.status IN ('verified', 'success') THEN 1 END) AS verified
+       FROM ${source.table} t ${whereSql}`,
+      params
+    );
+
+    const list = await db.query(
+      `SELECT ${source.rows} FROM ${source.table} t ${whereSql}
+       ORDER BY t.created_at DESC, t.id DESC
+       LIMIT ${ME_PAGE_SIZE} OFFSET ${(page - 1) * ME_PAGE_SIZE}`,
+      params
+    );
+
+    // Player IDs for deposits claimed through "Number verify".
+    const players = {};
+    if (type === 'sms' && list.rows.length > 0) {
+      const claimed = await db.query(
+        'SELECT sms_id, deposit_user_code FROM three_digit_transactions WHERE sms_id = ANY($1::int[])',
+        [list.rows.map((row) => row.id)]
+      ).catch((err) => {
+        if (err.code === '42P01') return { rows: [] }; // table not created yet
+        throw err;
+      });
+      claimed.rows.forEach((row) => { players[row.sms_id] = row.deposit_user_code; });
+    }
+
+    const rows = list.rows.map((row) => {
+      const message = row.message || row.sms_body || '';
+      const trxInMessage = message.match(/(?:TrxID|TxnID)\s*:?\s*([A-Za-z0-9]+)/i);
+      return {
+        trx_id: row.trx_id || (trxInMessage ? trxInMessage[1] : ''),
+        amount: Number(row.amount),
+        sender: row.sender || '',
+        player: row.submitted_user_code || players[row.id] || '',
+        user: row.action_by_username || '',
+        status: row.status || '',
+        message,
+        created_at: row.created_at
+      };
+    });
+
+    const summary = totals.rows[0];
+    return res.json({
+      success: true,
+      page,
+      pages: Math.max(Math.ceil(Number(summary.count) / ME_PAGE_SIZE), 1),
+      count: Number(summary.count),
+      amount: Number(summary.amount),
+      pending: Number(summary.pending),
+      verified: Number(summary.verified),
+      rows
+    });
+  } catch (err) {
+    if (err.code === '42P01') { // table not created yet
+      return res.json({ success: true, page: 1, pages: 1, count: 0, amount: 0, pending: 0, verified: 0, rows: [] });
+    }
+    console.error('❌ /me history failed:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// The page itself.
+app.get('/me', requireMeLogin, (req, res) => res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transaction history</title>
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #070b13; color: #e2e8f0; font: 15px/1.45 'Hind Siliguri', sans-serif; padding: 24px 16px 48px; }
+  main { max-width: 1120px; margin: 0 auto; }
+  h1 { font-size: 24px; color: #fff; margin-bottom: 16px; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid #06b6d4; outline-offset: 2px; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid #1e2d4a; }
+  .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 14px; color: #94a3b8; font-weight: 600; }
+  .tabs button[aria-pressed=true] { color: #fff; border-color: #06b6d4; }
+  .tools { display: flex; gap: 10px; margin-bottom: 14px; }
+  .tools input, .tools select, .tools button, .pager button { height: 46px; background: #0f1626; border: 1px solid #1e2d4a; border-radius: 10px; padding: 0 14px; }
+  .tools input { flex: 1; min-width: 0; font-size: 16px; }
+  .tools input::placeholder { color: #7b8ba5; }
+  .summary { display: flex; flex-wrap: wrap; gap: 6px 24px; color: #94a3b8; margin-bottom: 14px; }
+  .summary b { color: #fff; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; background: #0f1626; border-radius: 12px; overflow: hidden; }
+  th { text-align: left; font-size: 13px; color: #94a3b8; font-weight: 600; padding: 12px 14px; border-bottom: 1px solid #1e2d4a; }
+  td { padding: 12px 14px; border-bottom: 1px solid #172238; vertical-align: top; overflow-wrap: anywhere; }
+  .num { text-align: right; white-space: nowrap; font-weight: 700; color: #fff; font-variant-numeric: tabular-nums; }
+  .trx { font-weight: 700; color: #fff; }
+  .time { white-space: nowrap; color: #94a3b8; }
+  .pending { color: #fbbf24; } .verified, .success { color: #34d399; } .ignored { color: #94a3b8; }
+  .status { font-weight: 600; text-transform: capitalize; }
+  details summary { cursor: pointer; color: #67d5e8; }
+  details p { white-space: pre-wrap; margin-top: 6px; max-width: 44ch; color: #cbd5e1; }
+  .note { padding: 36px 16px; text-align: center; color: #94a3b8; }
+  .pager { display: flex; justify-content: center; align-items: center; gap: 14px; margin-top: 18px; }
+  button:disabled { opacity: .4; cursor: default; }
+  [hidden] { display: none !important; }
+  @media (max-width: 720px) {
+    .tools { flex-wrap: wrap; } .tools input { flex-basis: 100%; } .tools select { flex: 1; }
+    .tabs button { flex: 1; padding: 10px 4px; }
+    table, tbody, tr, td { display: block; } thead { display: none; } table { background: none; }
+    tr { background: #0f1626; border: 1px solid #1e2d4a; border-radius: 12px; margin-bottom: 10px; padding: 8px 14px; }
+    td { display: flex; justify-content: space-between; gap: 16px; padding: 5px 0; border: 0; text-align: right; }
+    td:empty { display: none; }
+    td::before { content: attr(data-label); color: #94a3b8; font-weight: 400; flex: none; }
+    details p { text-align: left; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Transaction history</h1>
+  <div class="tabs">
+    <button data-type="sms" aria-pressed="true">Payments</button>
+    <button data-type="remittance" aria-pressed="false">Remittance</button>
+    <button data-type="vip" aria-pressed="false">Private users</button>
+  </div>
+  <div class="tools">
+    <input id="search" type="search" autocomplete="off">
+    <select id="status" aria-label="Status"></select>
+    <button id="refresh">Refresh</button>
+  </div>
+  <div class="summary" id="summary" aria-live="polite"></div>
+  <table id="table"><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table>
+  <div class="note" id="note" hidden></div>
+  <div class="pager" id="pager"><button id="prev">Previous</button><span id="pageText"></span><button id="next">Next</button></div>
+</main>
+<script>
+  var TABS = {
+    sms: { search: 'Search by TrxID', statuses: ['pending', 'verified', 'ignored'],
+      columns: [['trx_id', 'TrxID'], ['amount', 'Amount'], ['sender', 'From'], ['player', 'Player ID'], ['status', 'Status'], ['created_at', 'Time'], ['message', 'SMS']] },
+    remittance: { search: 'Search by TrxID', statuses: ['pending', 'verified', 'ignored'],
+      columns: [['trx_id', 'TrxID'], ['amount', 'Amount'], ['player', 'Player ID'], ['user', 'User'], ['status', 'Status'], ['created_at', 'Time'], ['message', 'SMS']] },
+    vip: { search: 'Search by player ID (no TrxID here)', statuses: ['success'],
+      columns: [['player', 'Player ID'], ['amount', 'Amount'], ['user', 'User'], ['status', 'Status'], ['created_at', 'Time']] }
+  };
+  var type = 'sms', page = 1, requestNo = 0, timer;
+  function el(id) { return document.getElementById(id); }
+  function money(n) { return '\\u09F3' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function time(value) {
+    return value ? new Date(value).toLocaleString('en-GB', { timeZone: 'Asia/Dhaka', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }) : '';
+  }
+  // textContent only: SMS text must never be treated as HTML.
+  function make(tag, text, className) {
+    var node = document.createElement(tag);
+    if (text !== undefined) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  }
+  function cell(row, key, label) {
+    var td = make('td'), value = row[key];
+    td.dataset.label = label;
+    if (key === 'amount') { td.className = 'num'; td.textContent = money(value); }
+    else if (key === 'created_at') { td.className = 'time'; td.textContent = time(value); }
+    else if (key === 'status') { if (value) td.appendChild(make('span', value, 'status ' + value)); }
+    else if (key === 'message') {
+      if (value) { var d = make('details'); d.appendChild(make('summary', 'View')); d.appendChild(make('p', value)); td.appendChild(d); }
+    } else { if (key === 'trx_id') td.className = 'trx'; td.textContent = value; }
+    return td;
+  }
+  function showNote(text) { el('note').textContent = text; el('note').hidden = !text; el('table').hidden = !!text; }
+  function load() {
+    var current = ++requestNo;
+    var q = el('search').value.trim();
+    var query = new URLSearchParams({ type: type, q: q, status: el('status').value, page: page });
+    fetch('/me/data?' + query).then(function (r) {
+      return r.json();
+    }).then(function (data) {
+      if (current !== requestNo) return;
+      if (!data.success) throw new Error(data.error);
+      if (page > data.pages) { page = data.pages; return load(); }
+      var facts = [['Transactions', data.count.toLocaleString('en-US')], ['Total', money(data.amount)]];
+      if (type !== 'vip') facts.push(['Pending', data.pending.toLocaleString('en-US')], ['Verified', data.verified.toLocaleString('en-US')]);
+      el('summary').replaceChildren.apply(el('summary'), facts.map(function (f) {
+        var s = make('span', f[0] + ' '); s.appendChild(make('b', f[1])); return s;
+      }));
+      el('body').replaceChildren.apply(el('body'), data.rows.map(function (row) {
+        var tr = make('tr');
+        TABS[type].columns.forEach(function (c) { tr.appendChild(cell(row, c[0], c[1])); });
+        return tr;
+      }));
+      showNote(data.rows.length ? '' : (q ? 'Nothing found for "' + q + '".' : 'No transactions here yet.'));
+      el('pager').hidden = data.pages < 2;
+      el('pageText').textContent = 'Page ' + page + ' of ' + data.pages;
+      el('prev').disabled = page <= 1;
+      el('next').disabled = page >= data.pages;
+    }).catch(function (err) {
+      if (current !== requestNo) return;
+      el('summary').replaceChildren(); el('pager').hidden = true;
+      showNote('Could not load transactions: ' + err.message + '. Press Refresh to try again.');
+    });
+  }
+  function openTab(name) {
+    type = name; page = 1;
+    document.querySelectorAll('.tabs button').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.type === name); });
+    el('search').value = '';
+    el('search').placeholder = TABS[name].search;
+    el('search').setAttribute('aria-label', TABS[name].search);
+    el('status').hidden = name === 'vip';
+    el('status').replaceChildren(new Option('All statuses', ''));
+    TABS[name].statuses.forEach(function (s) { el('status').add(new Option(s[0].toUpperCase() + s.slice(1), s)); });
+    el('head').replaceChildren.apply(el('head'), TABS[name].columns.map(function (c) { return make('th', c[1], c[0] === 'amount' ? 'num' : ''); }));
+    load();
+  }
+  document.querySelectorAll('.tabs button').forEach(function (b) { b.onclick = function () { openTab(b.dataset.type); }; });
+  el('search').oninput = function () { clearTimeout(timer); timer = setTimeout(function () { page = 1; load(); }, 300); };
+  el('status').onchange = function () { page = 1; load(); };
+  el('refresh').onclick = load;
+  el('prev').onclick = function () { page--; load(); };
+  el('next').onclick = function () { page++; load(); };
+  openTab('sms');
+</script>
+</body>
+</html>`));
+
+// ============================================================
 // Start server
 // ============================================================
 const PORT = 4001;
